@@ -6450,9 +6450,6 @@ typedef PACKED_PRE struct PACKED_POST {
 
   //The MPDU frame length of a beacon or probe rsp. data is the start of the frame
   tANI_U16    frameLength;
-
-  tANI_U32  freq;
-
 } tPrefNetwFoundParams, * tpPrefNetwFoundParams;
 
 /*
