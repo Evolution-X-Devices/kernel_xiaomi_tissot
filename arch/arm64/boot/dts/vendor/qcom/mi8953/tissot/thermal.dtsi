@@ -1,0 +1,10 @@
+/* The PMI8950 divides USBIN and DCIN by 20, not by 10 */
+&pmi8950_vadc {
+	usbin {
+		qcom,pre-scaling = <1 20>;
+	};
+
+	dcin {
+		qcom,pre-scaling = <1 20>;
+	};
+};
