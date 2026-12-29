@@ -1,0 +1,104 @@
+/*
+ * Thermistors the VADC driver has to report as thermal sensors: the case
+ * (PM8953 channel 0x13) and the charger die (PMI8950 channel 0x0d).
+ */
+&pm8953_vadc {
+	#thermal-sensor-cells = <1>;
+
+	case_therm {
+		qcom,scale-fn-type = <1>; /* SCALE_THERM_100K_PULLUP */
+		qcom,iio-chan-type-override = "IIO_TEMP";
+		qcom,vadc-thermal-node;
+	};
+};
+
+&pmi8950_vadc {
+	/* The PMI8950 divides USBIN and DCIN by 20, not by 10 */
+	usbin {
+		qcom,pre-scaling = <1 20>;
+	};
+
+	dcin {
+		qcom,pre-scaling = <1 20>;
+	};
+
+	chg_temp {
+		qcom,vadc-thermal-node;
+	};
+};
+
+/*
+ * Limits by the case temperature. The numbers are those of thermal-engine.conf
+ * (BATTERY_CHARGING_CTL and SS-CASE-THERM), which has no effect on this kernel:
+ * the battery supply has no system_temp_level, and there is no msm_thermal.
+ *
+ * Charger levels are indexes into qcom,thermal-mitigation, the input current.
+ * With Quick Charge qpnp-smbcharger uses a table of its own:
+ *
+ *   level   5 V charger   Quick Charge
+ *     2       2000 mA       1500 mA
+ *    3, 4     1000 mA       1000 mA
+ *     5        500 mA        500 mA
+ *
+ * The driver takes 1800 mA from a 5 V charger, so level 2 only matters with
+ * Quick Charge. The VADC has no trip interrupts, so the zone is polled.
+ */
+&thermal_zones {
+	case-therm-adc {
+		status = "okay";
+	};
+
+	case-therm-limit {
+		polling-delay-passive = <10000>;
+		polling-delay = <10000>;
+		thermal-sensors = <&pm8953_vadc 0x13>;
+		thermal-governor = "step_wise";
+
+		trips {
+			case_chg_trip0: case-chg-trip0 {
+				temperature = <38000>;
+				hysteresis = <3000>;
+				type = "passive";
+			};
+			case_chg_trip1: case-chg-trip1 {
+				temperature = <40000>;
+				hysteresis = <2000>;
+				type = "passive";
+			};
+			case_chg_trip2: case-chg-trip2 {
+				temperature = <43000>;
+				hysteresis = <3000>;
+				type = "passive";
+			};
+			case_chg_trip3: case-chg-trip3 {
+				temperature = <48000>;
+				hysteresis = <5000>;
+				type = "passive";
+			};
+		};
+
+		cooling-maps {
+			case_chg0 {
+				trip = <&case_chg_trip0>;
+				cooling-device = <&qpnp_smbcharger 2 2>;
+			};
+			case_chg1 {
+				trip = <&case_chg_trip1>;
+				cooling-device = <&qpnp_smbcharger 3 3>;
+			};
+			case_chg2 {
+				trip = <&case_chg_trip2>;
+				cooling-device = <&qpnp_smbcharger 4 4>;
+			};
+			case_chg3 {
+				trip = <&case_chg_trip3>;
+				cooling-device = <&qpnp_smbcharger 5 5>;
+			};
+			/* CPUs: up to three steps down, to 1689.6 MHz */
+			case_cpu {
+				trip = <&case_chg_trip2>;
+				cooling-device = <&CPU0 THERMAL_NO_LIMIT 3>;
+			};
+		};
+	};
+};
