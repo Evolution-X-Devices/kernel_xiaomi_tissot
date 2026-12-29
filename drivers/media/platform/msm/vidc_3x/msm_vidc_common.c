@@ -322,7 +322,7 @@ static int msm_comm_get_mbs_per_sec(struct msm_vidc_inst *inst)
 int msm_comm_get_inst_load(struct msm_vidc_inst *inst,
 		enum load_calc_quirks quirks)
 {
-	int load = 0;
+	int load = 0, mbs_per_sec;
 
 	mutex_lock(&inst->lock);
 
@@ -330,7 +330,13 @@ int msm_comm_get_inst_load(struct msm_vidc_inst *inst,
 		inst->state < MSM_VIDC_STOP_DONE))
 		goto exit;
 
-	load = msm_comm_get_mbs_per_sec(inst);
+	if ((quirks & LOAD_CALC_IGNORE_OPERATING_RATE) &&
+		inst->session_type == MSM_VIDC_DECODER)
+		mbs_per_sec = msm_comm_get_mbs_per_frame(inst) *
+				inst->prop.fps;
+	else
+		mbs_per_sec = msm_comm_get_mbs_per_sec(inst);
+	load = mbs_per_sec;
 
 	if (is_thumbnail_session(inst)) {
 		if (quirks & LOAD_CALC_IGNORE_THUMBNAIL_LOAD)
@@ -361,7 +367,7 @@ int msm_comm_get_inst_load(struct msm_vidc_inst *inst,
 			dprintk(VIDC_INFO, "instance:%pK fps = 0\n", inst);
 			load = 0;
 		} else {
-			load = msm_comm_get_mbs_per_sec(inst) / inst->prop.fps;
+			load = mbs_per_sec / inst->prop.fps;
 		}
 	}
 
@@ -2956,6 +2962,38 @@ static void msm_vidc_print_running_insts(struct msm_vidc_core *core)
 	mutex_unlock(&core->lock);
 }
 
+/*
+ * Check that the hardware can take a session next to the running ones.
+ *
+ * The operating rate of a decoder is what the player would like to get (75
+ * for a 60 fps clip at 1.25x speed), so it sets the clocks but is no reason
+ * to refuse. For an encoder it can be the real capture rate and counts.
+ * A decoder that has the hardware for itself is always admitted, its
+ * resolution is checked separately: when it is too slow it drops frames,
+ * while an error makes players give up on the resolution completely.
+ */
+static bool msm_vidc_load_fits(struct msm_vidc_inst *inst,
+		int *needed, int *max_load)
+{
+	struct msm_vidc_core *core = inst->core;
+	enum load_calc_quirks quirks = LOAD_CALC_IGNORE_TURBO_LOAD |
+		LOAD_CALC_IGNORE_THUMBNAIL_LOAD |
+		LOAD_CALC_IGNORE_NON_REALTIME_LOAD |
+		LOAD_CALC_IGNORE_IDLE_LOAD |
+		LOAD_CALC_IGNORE_OPERATING_RATE;
+
+	*needed = msm_comm_get_load(core, MSM_VIDC_DECODER, quirks) +
+		msm_comm_get_load(core, MSM_VIDC_ENCODER, quirks);
+	*max_load = core->resources.max_load +
+		inst->capability.mbs_per_frame.max;
+
+	if (*needed <= *max_load)
+		return true;
+
+	return inst->session_type == MSM_VIDC_DECODER &&
+		*needed == msm_comm_get_inst_load(inst, quirks);
+}
+
 static int msm_vidc_load_resources(int flipped_state,
 	struct msm_vidc_inst *inst)
 {
@@ -2963,10 +3001,6 @@ static int msm_vidc_load_resources(int flipped_state,
 	struct hfi_device *hdev;
 	int num_mbs_per_sec = 0, max_load_adj = 0;
 	struct msm_vidc_core *core;
-	enum load_calc_quirks quirks = LOAD_CALC_IGNORE_TURBO_LOAD |
-		LOAD_CALC_IGNORE_THUMBNAIL_LOAD |
-		LOAD_CALC_IGNORE_NON_REALTIME_LOAD |
-		LOAD_CALC_IGNORE_IDLE_LOAD;
 
 	if (!inst || !inst->core || !inst->core->device) {
 		dprintk(VIDC_ERR, "%s invalid parameters\n", __func__);
@@ -2989,14 +3023,7 @@ static int msm_vidc_load_resources(int flipped_state,
 		return -EINVAL;
 	}
 
-	num_mbs_per_sec =
-		msm_comm_get_load(core, MSM_VIDC_DECODER, quirks) +
-		msm_comm_get_load(core, MSM_VIDC_ENCODER, quirks);
-
-	max_load_adj = core->resources.max_load +
-		inst->capability.mbs_per_frame.max;
-
-	if (num_mbs_per_sec > max_load_adj) {
+	if (!msm_vidc_load_fits(inst, &num_mbs_per_sec, &max_load_adj)) {
 		dprintk(VIDC_ERR, "HW is overloaded, needed: %d max: %d\n",
 			num_mbs_per_sec, max_load_adj);
 		msm_vidc_print_running_insts(core);
@@ -5042,19 +5069,9 @@ int msm_vidc_trigger_ssr(struct msm_vidc_core *core,
 static int msm_vidc_load_supported(struct msm_vidc_inst *inst)
 {
 	int num_mbs_per_sec = 0, max_load_adj = 0;
-	enum load_calc_quirks quirks = LOAD_CALC_IGNORE_TURBO_LOAD |
-		LOAD_CALC_IGNORE_THUMBNAIL_LOAD |
-		LOAD_CALC_IGNORE_NON_REALTIME_LOAD |
-		LOAD_CALC_IGNORE_IDLE_LOAD;
 
 	if (inst->state == MSM_VIDC_OPEN_DONE) {
-		max_load_adj = inst->core->resources.max_load +
-			inst->capability.mbs_per_frame.max;
-		num_mbs_per_sec = msm_comm_get_load(inst->core,
-					MSM_VIDC_DECODER, quirks);
-		num_mbs_per_sec += msm_comm_get_load(inst->core,
-					MSM_VIDC_ENCODER, quirks);
-		if (num_mbs_per_sec > max_load_adj) {
+		if (!msm_vidc_load_fits(inst, &num_mbs_per_sec, &max_load_adj)) {
 			dprintk(VIDC_ERR,
 				"H/W is overloaded. needed: %d max: %d\n",
 				num_mbs_per_sec,
