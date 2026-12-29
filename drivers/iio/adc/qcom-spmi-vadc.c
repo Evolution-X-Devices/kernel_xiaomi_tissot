@@ -17,6 +17,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/log2.h>
+#include <linux/thermal.h>
 
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
 
@@ -96,6 +97,17 @@ struct vadc_channel_prop {
 
 	/* Copied from `struct iio_chan_spec` */
 	enum iio_chan_type chan_type;
+};
+
+/*
+ * A channel marked "qcom,vadc-thermal-node" in DT is registered as a
+ * thermal sensor with its channel number as the sensor id, the way the
+ * 4.9 qpnp-vadc driver did, so existing thermal zones such as
+ * <&pm8953_vadc 0x13> keep working.
+ */
+struct vadc_thermal_sensor {
+	struct iio_dev		*indio_dev;
+	unsigned int		index;
 };
 
 /**
@@ -889,6 +901,77 @@ static int vadc_check_revision(struct vadc_priv *vadc)
 	return 0;
 }
 
+/*
+ * Some sensors have no supply of their own: the charger die sensor of the
+ * PMI8950 gets it from USBIN. Without a charger it does not measure anything,
+ * and the reading can be far outside of what a sensor can report.
+ */
+#define VADC_THERMAL_MIN_MC	(-40000)
+#define VADC_THERMAL_MAX_MC	150000
+
+static int vadc_thermal_get_temp(void *data, int *temp)
+{
+	struct vadc_thermal_sensor *sensor = data;
+	struct vadc_priv *vadc = iio_priv(sensor->indio_dev);
+	int ret, val, val2;
+
+	ret = vadc_read_raw(sensor->indio_dev, &vadc->iio_chans[sensor->index],
+			    &val, &val2, IIO_CHAN_INFO_PROCESSED);
+	if (ret < 0)
+		return ret;
+
+	if (val < VADC_THERMAL_MIN_MC || val > VADC_THERMAL_MAX_MC)
+		return -ENODATA;
+
+	*temp = val;
+	return 0;
+}
+
+static const struct thermal_zone_of_device_ops vadc_thermal_ops = {
+	.get_temp = vadc_thermal_get_temp,
+};
+
+static void vadc_register_thermal(struct vadc_priv *vadc,
+				  struct iio_dev *indio_dev,
+				  struct device_node *node)
+{
+	struct vadc_thermal_sensor *sensor;
+	struct thermal_zone_device *tzd;
+	struct device_node *child;
+	unsigned int i;
+	u32 chan;
+
+	for_each_available_child_of_node(node, child) {
+		if (!of_property_read_bool(child, "qcom,vadc-thermal-node"))
+			continue;
+		if (of_property_read_u32(child, "reg", &chan))
+			continue;
+
+		for (i = 0; i < vadc->nchannels; i++)
+			if (vadc->chan_props[i].channel == chan)
+				break;
+		if (i == vadc->nchannels)
+			continue;
+
+		sensor = devm_kzalloc(vadc->dev, sizeof(*sensor), GFP_KERNEL);
+		if (!sensor) {
+			of_node_put(child);
+			return;
+		}
+		sensor->indio_dev = indio_dev;
+		sensor->index = i;
+
+		tzd = devm_thermal_zone_of_sensor_register(vadc->dev, chan,
+						sensor, &vadc_thermal_ops);
+		if (IS_ERR(tzd))
+			dev_dbg(vadc->dev, "%02x: no thermal zone (%ld)\n",
+				chan, PTR_ERR(tzd));
+		else
+			dev_info(vadc->dev, "%02x: thermal sensor %s\n",
+				 chan, tzd->type);
+	}
+}
+
 static int vadc_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
@@ -955,7 +1038,13 @@ static int vadc_probe(struct platform_device *pdev)
 	indio_dev->channels = vadc->iio_chans;
 	indio_dev->num_channels = vadc->nchannels;
 
-	return devm_iio_device_register(dev, indio_dev);
+	ret = devm_iio_device_register(dev, indio_dev);
+	if (ret)
+		return ret;
+
+	vadc_register_thermal(vadc, indio_dev, node);
+
+	return 0;
 }
 
 static const struct of_device_id vadc_match_table[] = {
