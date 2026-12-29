@@ -104,6 +104,8 @@ bool msm_comm_turbo_session(struct msm_vidc_inst *inst)
 	return !!(inst->flags & VIDC_TURBO);
 }
 
+#define MSM_VIDC_IDLE_SESSION_NS (1000ULL * NSEC_PER_MSEC)
+
 static inline bool is_thumbnail_session(struct msm_vidc_inst *inst)
 {
 	return !!(inst->flags & VIDC_THUMBNAIL);
@@ -361,6 +363,21 @@ int msm_comm_get_inst_load(struct msm_vidc_inst *inst,
 		} else {
 			load = msm_comm_get_mbs_per_sec(inst) / inst->prop.fps;
 		}
+	}
+
+	/*
+	 * Players keep extra decoders open for the next clips (Instagram
+	 * keeps up to three). A decoder that has not queued a buffer for a
+	 * second does not load the hardware, so do not count it when
+	 * admitting a new session. One that has not started yet is counted,
+	 * and so is every encoder: it has to keep up when it goes on.
+	 */
+	if ((quirks & LOAD_CALC_IGNORE_IDLE_LOAD) &&
+		inst->session_type == MSM_VIDC_DECODER) {
+		u64 last = READ_ONCE(inst->last_qbuf_ns);
+
+		if (last && ktime_get_ns() > last + MSM_VIDC_IDLE_SESSION_NS)
+			load = 0;
 	}
 
 exit:
@@ -2948,7 +2965,8 @@ static int msm_vidc_load_resources(int flipped_state,
 	struct msm_vidc_core *core;
 	enum load_calc_quirks quirks = LOAD_CALC_IGNORE_TURBO_LOAD |
 		LOAD_CALC_IGNORE_THUMBNAIL_LOAD |
-		LOAD_CALC_IGNORE_NON_REALTIME_LOAD;
+		LOAD_CALC_IGNORE_NON_REALTIME_LOAD |
+		LOAD_CALC_IGNORE_IDLE_LOAD;
 
 	if (!inst || !inst->core || !inst->core->device) {
 		dprintk(VIDC_ERR, "%s invalid parameters\n", __func__);
@@ -2961,6 +2979,9 @@ static int msm_vidc_load_resources(int flipped_state,
 				"Core is in bad state can't do load res\n");
 		return -EINVAL;
 	}
+
+	/* The session being admitted always counts as active. */
+	WRITE_ONCE(inst->last_qbuf_ns, ktime_get_ns());
 
 	if (inst->state == MSM_VIDC_CORE_INVALID) {
 		dprintk(VIDC_ERR,
@@ -5023,7 +5044,8 @@ static int msm_vidc_load_supported(struct msm_vidc_inst *inst)
 	int num_mbs_per_sec = 0, max_load_adj = 0;
 	enum load_calc_quirks quirks = LOAD_CALC_IGNORE_TURBO_LOAD |
 		LOAD_CALC_IGNORE_THUMBNAIL_LOAD |
-		LOAD_CALC_IGNORE_NON_REALTIME_LOAD;
+		LOAD_CALC_IGNORE_NON_REALTIME_LOAD |
+		LOAD_CALC_IGNORE_IDLE_LOAD;
 
 	if (inst->state == MSM_VIDC_OPEN_DONE) {
 		max_load_adj = inst->core->resources.max_load +
